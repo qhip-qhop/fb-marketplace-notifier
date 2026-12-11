@@ -2,8 +2,7 @@ name: Marketplace Monitor
 
 on:
   schedule:
-    # Runs every 20 minutes (at :07, :27, :47 past the hour to avoid top-of-hour GitHub delays)
-    - cron: '7,27,47 * * * *'
+    - cron: '*/5 * * * *'
   workflow_dispatch: # Adds a manual "Run workflow" button in GitHub so you can test anytime
 
 jobs:
