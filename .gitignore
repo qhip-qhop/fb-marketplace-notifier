@@ -1,6 +1,4 @@
 .github/
-.github/workflows
-.github/workflows/monitor.yaml
 .env
 venv/
 __pycache__/
