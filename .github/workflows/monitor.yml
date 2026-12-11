@@ -2,9 +2,8 @@ name: Marketplace Monitor
 
 on:
   schedule:
-    # Runs every 15 minutes (adjust to '*/10 * * * *' for every 10 mins)
     - cron: '*/10 * * * *'
-  workflow_dispatch: # Lets you click "Run workflow" manually anytime
+  workflow_dispatch:
 
 jobs:
   check-marketplace:
@@ -21,13 +20,15 @@ jobs:
           python-version: '3.12'
           cache: 'pip'
 
-      - name: Install dependencies
-        run: pip install -r requirements.txt
+      - name: Install dependencies & Chromium
+        run: |
+          pip install -r requirements.txt
+          playwright install chromium --with-deps
 
       - name: Run monitor script
         env:
           DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
           CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
-          APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
+          FB_COOKIES: ${{ secrets.FB_COOKIES }}
           RUN_ONCE: "true"
         run: python monitor.py

@@ -2,52 +2,88 @@ import os
 import re
 import json
 import asyncio
+import importlib
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
+from urllib.parse import quote_plus
 import discord
 from discord import app_commands
 from discord.ext import tasks
 from dotenv import load_dotenv
-from apify_client import ApifyClient
 
-# 1. Load environment variables (works both locally with .env and in GitHub Actions)
+
+def async_playwright():
+    """Load Playwright only when scraping, with a clear setup error."""
+    try:
+        module = importlib.import_module("playwright.async_api")
+        return module.async_playwright()
+    except ImportError as exc:
+        raise RuntimeError(
+            "Playwright is not installed. Install it with "
+            "'pip install playwright' and run 'playwright install chromium'."
+        ) from exc
+
+# 1. Load environment variables
 env_path = Path(__file__).resolve().parent / ".env"
 if env_path.exists():
     load_dotenv(dotenv_path=env_path)
 
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
-APIFY_TOKEN = os.getenv("APIFY_TOKEN")
 raw_channel_id = os.getenv("CHANNEL_ID")
-
-# Set RUN_ONCE=true on GitHub Actions; false when running continuously on your PC
-RUN_ONCE = os.getenv("RUN_ONCE", "true").lower() == "true"
+RUN_ONCE = os.getenv("RUN_ONCE", "false").lower() == "true"
 LOOP_SECONDS = int(os.getenv("LOOP_SECONDS", "300"))
 
-if not all([DISCORD_TOKEN, APIFY_TOKEN, raw_channel_id]):
-    raise ValueError("Missing DISCORD_TOKEN, APIFY_TOKEN, or CHANNEL_ID environment variables!")
+if not all([DISCORD_TOKEN, raw_channel_id]):
+    raise ValueError("Missing DISCORD_TOKEN or CHANNEL_ID environment variables!")
 
 FORUM_CHANNEL_ID = int(raw_channel_id)
-PH_TZ = timezone(timedelta(hours=8))  # Philippine Standard Time (UTC+8)
+PH_TZ = timezone(timedelta(hours=8))
 
-# Default configuration (used if no config post exists yet)
 DEFAULT_CONFIG = {
-    "keywords": ["macbook"],
-    "location": "Cebu City, Philippines",
+    "keywords": ["keyboard"],
+    "location_slug": "cebu",
     "radius_km": 10,
     "max_age_hours": 3,
     "min_price": 0,
-    "max_price": 0,  # 0 = no upper limit
-    "max_results": 15,
+    "max_price": 0,
     "paused": False,
 }
 
 CONFIG_HEADER = "⚙️ **MONITOR_CONFIG**"
 
 
+# --- Cookie Loader ---
+
+def load_fb_cookies() -> list[dict]:
+    """Loads Facebook session cookies from FB_COOKIES env var or local fb_cookies.json."""
+    raw = os.getenv("FB_COOKIES")
+    if not raw:
+        cookie_file = Path(__file__).resolve().parent / "fb_cookies.json"
+        if cookie_file.exists():
+            raw = cookie_file.read_text(encoding="utf-8")
+
+    if not raw:
+        raise ValueError("Missing FB_COOKIES secret or local fb_cookies.json file!")
+
+    cookies = json.loads(raw)
+    cleaned = []
+    for c in cookies:
+        cookie = {
+            "name": c["name"],
+            "value": c["value"],
+            "domain": c.get("domain", ".facebook.com"),
+            "path": c.get("path", "/"),
+        }
+        same_site = str(c.get("sameSite", "")).capitalize()
+        if same_site in ("Strict", "Lax", "None"):
+            cookie["sameSite"] = same_site
+        cleaned.append(cookie)
+    return cleaned
+
+
 # --- Discord Config & Heartbeat Storage ---
 
 def format_config_message(config: dict, heartbeat_status: str = "Waiting for first scan...") -> str:
-    """Formats the JSON config block plus the live heartbeat footer."""
     return (
         f"{CONFIG_HEADER}\n"
         f"```json\n{json.dumps(config, indent=2)}\n```\n"
@@ -56,7 +92,6 @@ def format_config_message(config: dict, heartbeat_status: str = "Waiting for fir
 
 
 async def get_or_create_config(forum: discord.ForumChannel) -> tuple[dict, discord.Message]:
-    """Reads parameters from the config post in the forum, or creates one."""
     all_threads = list(forum.threads)
     async for archived in forum.archived_threads(limit=20):
         all_threads.append(archived)
@@ -83,15 +118,153 @@ async def save_config(
     config: dict,
     heartbeat_status: str | None = None,
 ) -> None:
-    """Updates the stored JSON config and heartbeat line in Discord."""
     if heartbeat_status is None:
-        # Preserve existing heartbeat line if only config parameters were edited
         existing_match = re.search(r"💓 \*\*Heartbeat:\*\* (.+)", config_msg.content)
         heartbeat_status = existing_match.group(1) if existing_match else "Ready"
 
     await config_msg.edit(content=format_config_message(config, heartbeat_status))
 
 
+# --- Playwright Scraper (Intercepts Facebook's GraphQL JSON) ---
+
+def _extract_listings_from_json(node, found: list[dict]) -> None:
+    """Recursively walks Facebook's GraphQL/Relay JSON to extract Marketplace listing objects."""
+    if isinstance(node, dict):
+        if "marketplace_listing_title" in node and "id" in node:
+            found.append(node)
+        for v in node.values():
+            _extract_listings_from_json(v, found)
+    elif isinstance(node, list):
+        for item in node:
+            _extract_listings_from_json(item, found)
+
+
+async def scrape_marketplace_playwright(config: dict) -> list[dict]:
+    """Opens Marketplace in headless Chromium and captures listings via GraphQL, embedded JSON, and DOM."""
+    cookies = load_fb_cookies()
+    collected_by_id: dict[str, dict] = {}
+    location_slug = config.get("location_slug", "cebu").strip("/")
+
+    raw_kw = config["keywords"]
+    keywords = [raw_kw] if isinstance(raw_kw, str) else list(raw_kw)
+
+    async with async_playwright() as p:
+        print("  -> Launching Chromium...")
+        browser = await p.chromium.launch(headless=True)
+        context = await browser.new_context(
+            viewport={"width": 1366, "height": 900},
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            ),
+            locale="en-US",
+        )
+        await context.add_cookies(cookies)
+        page = await context.new_page()
+
+        async def handle_response(response):
+            if "/api/graphql" in response.url and response.status == 200:
+                try:
+                    text = await response.text()
+                    if "marketplace_listing_title" not in text:
+                        return
+                    for line in text.splitlines():
+                        line = line.strip()
+                        if not line:
+                            continue
+                        # Strip Facebook's anti-hijacking 'for (;;);' prefix
+                        if line.startswith("for (;;);"):
+                            line = line[len("for (;;);"):].strip()
+                        data = json.loads(line)
+                        batch: list[dict] = []
+                        _extract_listings_from_json(data, batch)
+                        for item in batch:
+                            lid = str(item.get("id", ""))
+                            if lid:
+                                collected_by_id[lid] = item
+                except Exception:
+                    pass
+
+        page.on("response", handle_response)
+
+        for idx, kw in enumerate(keywords, start=1):
+            print(f"  -> [{idx}/{len(keywords)}] Searching '{kw}'...")
+            encoded_kw = quote_plus(kw)
+            url = (
+                f"https://www.facebook.com/marketplace/{location_slug}/search/"
+                f"?query={encoded_kw}&sortBy=creation_time_descend&daysSinceListed=1&exact=false"
+            )
+            try:
+                await page.goto(url, wait_until="domcontentloaded", timeout=25000)
+                await page.wait_for_timeout(3500)
+            except Exception as nav_err:
+                print(f"     ⚠️ Timeout/error loading '{kw}': {nav_err}")
+                continue
+
+            if "login" in page.url.lower() or "checkpoint" in page.url.lower():
+                await browser.close()
+                raise RuntimeError("Facebook redirected to login/checkpoint — refresh FB_COOKIES!")
+
+            # 1) Parse all <script type="application/json"> tags in the page
+            script_payloads = await page.eval_on_selector_all(
+                'script[type="application/json"]',
+                "els => els.map(e => e.textContent)",
+            )
+            for raw_json in script_payloads:
+                if not raw_json or "marketplace_listing_title" not in raw_json:
+                    continue
+                try:
+                    parsed = json.loads(raw_json)
+                    batch: list[dict] = []
+                    _extract_listings_from_json(parsed, batch)
+                    for item in batch:
+                        lid = str(item.get("id", ""))
+                        if lid:
+                            collected_by_id[lid] = item
+                except Exception:
+                    pass
+
+            # Scroll to trigger lazy-loaded GraphQL feed requests
+            await page.mouse.wheel(0, 1500)
+            await page.wait_for_timeout(2000)
+
+            # 2) DOM Fallback: read rendered listing cards directly if JSON didn't catch them
+            if not collected_by_id:
+                dom_cards = await page.eval_on_selector_all(
+                    'a[href*="/marketplace/item/"]',
+                    """els => els.map(a => {
+                        const img = a.querySelector('img');
+                        return {
+                            href: a.href,
+                            text: a.innerText || '',
+                            img: img ? img.src : ''
+                        };
+                    })""",
+                )
+                for card in dom_cards:
+                    m = re.search(r"/marketplace/item/(\d+)", card.get("href", ""))
+                    if not m:
+                        continue
+                    lid = m.group(1)
+                    lines = [ln.strip() for ln in card.get("text", "").splitlines() if ln.strip()]
+                    if len(lines) < 2:
+                        continue
+                    price_str = lines[0]
+                    title_str = lines[1]
+                    loc_str = lines[2] if len(lines) > 2 else "Cebu City"
+                    collected_by_id[lid] = {
+                        "id": lid,
+                        "marketplace_listing_title": title_str,
+                        "listing_price": {"formatted_amount": price_str, "amount": price_str},
+                        "location": {"name": loc_str},
+                        "primary_listing_photo": {"image": {"uri": card.get("img")}} if card.get("img") else None,
+                    }
+
+            print(f"     Total unique listings captured so far: {len(collected_by_id)}")
+
+        await browser.close()
+
+    return list(collected_by_id.values())
 # --- Helpers ---
 
 def extract_listing_id(text: str) -> str | None:
@@ -101,7 +274,7 @@ def extract_listing_id(text: str) -> str | None:
     return match.group(1) if match else None
 
 
-async def get_seen_listing_ids(forum: discord.ForumChannel, limit: int = 50) -> set[str]:
+async def get_seen_listing_ids(forum: discord.ForumChannel, limit: int = 80) -> set[str]:
     seen_ids = set()
     threads = list(forum.threads)
     async for archived in forum.archived_threads(limit=limit):
@@ -113,7 +286,6 @@ async def get_seen_listing_ids(forum: discord.ForumChannel, limit: int = 50) -> 
         item_id = extract_listing_id(thread.name)
         if item_id:
             seen_ids.add(item_id)
-
         try:
             starter_msg = thread.starter_message or await thread.fetch_message(thread.id)
             for embed in starter_msg.embeds:
@@ -127,35 +299,12 @@ async def get_seen_listing_ids(forum: discord.ForumChannel, limit: int = 50) -> 
     return seen_ids
 
 
-def fetch_marketplace_listings(config: dict) -> list[dict]:
-    """Safely fetches listings from Apify, always returning a list even if 0 items are found."""
-    client = ApifyClient(APIFY_TOKEN)
-    run_input = {
-        "searchQueries": config["keywords"],
-        "locations": [config["location"]],
-        "radius": config["radius_km"],
-        "daysSinceListed": 1,
-        "maxItems": config["max_results"],
-        "sortBy": "newest",
-    }
-    run = client.actor("apimy/facebook-marketplace-scraper").call(run_input=run_input)
-    if not run or not getattr(run, "default_dataset_id", None):
-        return []
-
-    dataset_page = client.dataset(run.default_dataset_id).list_items()
-    return dataset_page.items if (dataset_page and dataset_page.items) else []
-
-
 def parse_numeric_price(item: dict) -> int | None:
     price_info = item.get("listing_price")
-    raw = (
-        price_info.get("amount")
-        if isinstance(price_info, dict)
-        else item.get("price") or item.get("formattedPrice")
-    )
+    raw = price_info.get("amount") if isinstance(price_info, dict) else item.get("price")
     if raw is None:
         return None
-    digits = re.sub(r"[^\d]", "", str(raw))
+    digits = re.sub(r"[^\d]", "", str(raw).split(".")[0])
     return int(digits) if digits else None
 
 
@@ -163,7 +312,6 @@ def format_price(item: dict) -> str:
     price_info = item.get("listing_price")
     if isinstance(price_info, dict) and price_info.get("formatted_amount"):
         return str(price_info["formatted_amount"])
-
     num = parse_numeric_price(item)
     if num is None:
         return "Price not listed"
@@ -172,56 +320,19 @@ def format_price(item: dict) -> str:
 
 def is_within_max_age(item: dict, max_hours: float) -> tuple[bool, str]:
     now = datetime.now(timezone.utc)
-    raw_time = (
-        item.get("creation_time")
-        or item.get("createdAt")
-        or item.get("listedAt")
-        or item.get("timestamp")
-    )
+    raw_time = item.get("creation_time") or item.get("createdAt")
     if raw_time is not None:
         try:
-            if isinstance(raw_time, (int, float)) or str(raw_time).isdigit():
-                ts = float(raw_time)
-                if ts > 1e12:
-                    ts /= 1000.0
-                listed_dt = datetime.fromtimestamp(ts, tz=timezone.utc)
-            else:
-                listed_dt = datetime.fromisoformat(str(raw_time).replace("Z", "+00:00"))
-                if listed_dt.tzinfo is None:
-                    listed_dt = listed_dt.replace(tzinfo=timezone.utc)
-
+            ts = float(raw_time)
+            if ts > 1e12:
+                ts /= 1000.0
+            listed_dt = datetime.fromtimestamp(ts, tz=timezone.utc)
             age_hours = (now - listed_dt).total_seconds() / 3600.0
             label = f"{max(1, int(age_hours * 60))}m ago" if age_hours < 1 else f"{age_hours:.1f}h ago"
             return age_hours <= max_hours, label
         except (ValueError, TypeError):
             pass
-
-    rel_text = str(
-        item.get("listedTime") or item.get("timeAgo") or item.get("dateListed") or ""
-    ).lower()
-    if rel_text:
-        if any(w in rel_text for w in ("just now", "second", "min", "sec")):
-            return True, rel_text
-        hour_match = re.search(r"(\d+)\s*(?:hour|hr)", rel_text)
-        if hour_match:
-            return int(hour_match.group(1)) <= max_hours, rel_text
-        if any(w in rel_text for w in ("day", "week", "month", "year")):
-            return False, rel_text
-
     return True, "Recently listed"
-
-
-def get_raw_title(item: dict) -> str:
-    return str(
-        item.get("marketplace_listing_title") or item.get("title") or item.get("name") or ""
-    ).strip()
-
-
-def get_url(item: dict) -> str:
-    url = item.get("url") or item.get("listingUrl") or item.get("link") or ""
-    if not url and item.get("id"):
-        url = f"https://www.facebook.com/marketplace/item/{item['id']}/"
-    return str(url)
 
 
 def format_title_and_notes(raw_title: str) -> tuple[str, str]:
@@ -240,9 +351,10 @@ def format_title_and_notes(raw_title: str) -> tuple[str, str]:
 
 
 def build_embed(item: dict, listed_age: str, radius_km: int) -> tuple[str, discord.Embed]:
-    raw_title = get_raw_title(item)
+    raw_title = str(item.get("marketplace_listing_title") or "Untitled Listing").strip()
     headline, extra_notes = format_title_and_notes(raw_title)
-    url = get_url(item)
+    listing_id = str(item["id"])
+    url = f"https://www.facebook.com/marketplace/item/{listing_id}/"
     price = format_price(item)
 
     location_info = item.get("location")
@@ -250,9 +362,10 @@ def build_embed(item: dict, listed_age: str, radius_km: int) -> tuple[str, disco
         location = (
             location_info.get("reverse_geocode", {}).get("city_page", {}).get("display_name")
             or location_info.get("name")
+            or "Cebu City"
         )
     else:
-        location = location_info or item.get("locationText") or "Cebu City"
+        location = "Cebu City"
 
     forum_post_title = f"[{price}] {headline}"[:100]
     description_parts = []
@@ -273,12 +386,10 @@ def build_embed(item: dict, listed_age: str, radius_km: int) -> tuple[str, disco
 
     photo = item.get("primary_listing_photo")
     image_url = photo.get("image", {}).get("uri") if isinstance(photo, dict) else None
-    if not image_url:
-        image_url = item.get("imageUrl") or item.get("image") or item.get("primaryPhoto")
     if image_url:
         embed.set_image(url=str(image_url))
 
-    embed.set_footer(text=f"ID: {extract_listing_id(url)} • {url}")
+    embed.set_footer(text=f"ID: {listing_id} • {url}")
     return forum_post_title, embed
 
 
@@ -307,31 +418,21 @@ class MarketplaceMonitorClient(discord.Client):
 
         try:
             channel = self.get_channel(FORUM_CHANNEL_ID) or await self.fetch_channel(FORUM_CHANNEL_ID)
-
-            if not isinstance(channel, discord.ForumChannel):
-                raise TypeError(
-                    f"Channel {FORUM_CHANNEL_ID} is a {type(channel).__name__}, not a ForumChannel!"
-                )
-
             config, config_msg = await get_or_create_config(channel)
 
             if config.get("paused"):
                 msg = f"Paused (checked at {now_pht})"
                 await save_config(config_msg, config, heartbeat_status=msg)
-                print(msg)
                 return f"⏸️ {msg}"
 
-            seen_ids = await get_seen_listing_ids(channel, limit=50)
-            print(f"[{now_pht}] Checking {config['keywords']} in {config['location']}...")
+            seen_ids = await get_seen_listing_ids(channel, limit=80)
+            print(f"[{now_pht}] Scraping {len(config['keywords'])} keywords via Playwright...")
 
-            listings = await asyncio.to_thread(fetch_marketplace_listings, config)
+            listings = await scrape_marketplace_playwright(config)
             if not listings:
-                heartbeat = f"Last checked **{now_pht}** — 0 listings returned by Marketplace."
+                heartbeat = f"Last checked **{now_pht}** — 0 listings returned."
                 await save_config(config_msg, config, heartbeat_status=heartbeat)
-                print(heartbeat)
                 return f"🔍 {heartbeat}"
-
-            print(f"Retrieved {len(listings)} listings from Apify.")
 
             new_posts = 0
             keywords = [k.lower() for k in config["keywords"]]
@@ -339,16 +440,11 @@ class MarketplaceMonitorClient(discord.Client):
             max_p = config.get("max_price", 0)
 
             for item in listings:
-                if not isinstance(item, dict):
-                    continue
-
-                url = get_url(item)
-                listing_id = str(item.get("id") or extract_listing_id(url) or "")
-                raw_title = get_raw_title(item)
+                listing_id = str(item.get("id") or "")
+                raw_title = str(item.get("marketplace_listing_title") or "")
 
                 if not listing_id or listing_id in seen_ids:
                     continue
-
                 if not any(kw in raw_title.lower() for kw in keywords):
                     continue
 
@@ -397,13 +493,11 @@ intents.message_content = True
 client = MarketplaceMonitorClient(intents=intents)
 
 
-# --- Slash Commands ---
-
 @client.tree.command(name="config", description="Update Facebook Marketplace monitor parameters")
 @app_commands.describe(
-    keywords="Comma-separated keywords (e.g., 'macbook, ipad pro')",
-    location="City/area (e.g., 'Cebu City, Philippines')",
-    radius_km="Search radius in km (e.g., 10)",
+    keywords="Comma-separated keywords (e.g., 'keyboard, mouse, headset')",
+    location_slug="Facebook URL city slug (e.g., 'cebu')",
+    radius_km="Search radius in km",
     max_age_hours="Only notify for items listed within X hours",
     min_price="Minimum price in PHP (0 to disable)",
     max_price="Maximum price in PHP (0 to disable)",
@@ -412,7 +506,7 @@ client = MarketplaceMonitorClient(intents=intents)
 async def update_config(
     interaction: discord.Interaction,
     keywords: str | None = None,
-    location: str | None = None,
+    location_slug: str | None = None,
     radius_km: int | None = None,
     max_age_hours: int | None = None,
     min_price: int | None = None,
@@ -425,8 +519,8 @@ async def update_config(
 
     if keywords is not None:
         config["keywords"] = [k.strip() for k in keywords.split(",") if k.strip()]
-    if location is not None:
-        config["location"] = location.strip()
+    if location_slug is not None:
+        config["location_slug"] = location_slug.strip()
     if radius_km is not None:
         config["radius_km"] = radius_km
     if max_age_hours is not None:
