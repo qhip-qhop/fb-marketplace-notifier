@@ -3,7 +3,7 @@ name: Marketplace Monitor
 on:
   schedule:
     # Runs every 15 minutes (adjust to '*/10 * * * *' for every 10 mins)
-    - cron: '*/5 * * * *'
+    - cron: '*/10 * * * *'
   workflow_dispatch: # Lets you click "Run workflow" manually anytime
 
 jobs:
