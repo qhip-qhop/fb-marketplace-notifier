@@ -2,7 +2,7 @@ import os
 import re
 import json
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 import discord
 from discord import app_commands
@@ -20,15 +20,16 @@ APIFY_TOKEN = os.getenv("APIFY_TOKEN")
 raw_channel_id = os.getenv("CHANNEL_ID")
 
 # Set RUN_ONCE=true on GitHub Actions; false when running continuously on your PC
-RUN_ONCE = True
-LOOP_SECONDS = int(os.getenv("LOOP_SECONDS", "300"))  # Default: 5 minutes locally
+RUN_ONCE = os.getenv("RUN_ONCE", "true").lower() == "true"
+LOOP_SECONDS = int(os.getenv("LOOP_SECONDS", "300"))
 
 if not all([DISCORD_TOKEN, APIFY_TOKEN, raw_channel_id]):
     raise ValueError("Missing DISCORD_TOKEN, APIFY_TOKEN, or CHANNEL_ID environment variables!")
 
 FORUM_CHANNEL_ID = int(raw_channel_id)
+PH_TZ = timezone(timedelta(hours=8))  # Philippine Standard Time (UTC+8)
 
-# Default configuration (used if no pinned config post exists yet)
+# Default configuration (used if no config post exists yet)
 DEFAULT_CONFIG = {
     "keywords": ["macbook"],
     "location": "Cebu City, Philippines",
@@ -43,10 +44,19 @@ DEFAULT_CONFIG = {
 CONFIG_HEADER = "⚙️ **MONITOR_CONFIG**"
 
 
-# --- Discord Config Storage ---
+# --- Discord Config & Heartbeat Storage ---
+
+def format_config_message(config: dict, heartbeat_status: str = "Waiting for first scan...") -> str:
+    """Formats the JSON config block plus the live heartbeat footer."""
+    return (
+        f"{CONFIG_HEADER}\n"
+        f"```json\n{json.dumps(config, indent=2)}\n```\n"
+        f"💓 **Heartbeat:** {heartbeat_status}"
+    )
+
 
 async def get_or_create_config(forum: discord.ForumChannel) -> tuple[dict, discord.Message]:
-    """Reads parameters from a config post in the forum, or creates one."""
+    """Reads parameters from the config post in the forum, or creates one."""
     all_threads = list(forum.threads)
     async for archived in forum.archived_threads(limit=20):
         all_threads.append(archived)
@@ -63,15 +73,23 @@ async def get_or_create_config(forum: discord.ForumChannel) -> tuple[dict, disco
             except Exception:
                 pass
 
-    content = f"{CONFIG_HEADER}\n```json\n{json.dumps(DEFAULT_CONFIG, indent=2)}\n```"
+    content = format_config_message(DEFAULT_CONFIG)
     created = await forum.create_thread(name=CONFIG_HEADER, content=content)
     return DEFAULT_CONFIG.copy(), created.message
 
 
-async def save_config(config_msg: discord.Message, config: dict) -> None:
-    """Updates the stored JSON config message in Discord."""
-    content = f"{CONFIG_HEADER}\n```json\n{json.dumps(config, indent=2)}\n```"
-    await config_msg.edit(content=content)
+async def save_config(
+    config_msg: discord.Message,
+    config: dict,
+    heartbeat_status: str | None = None,
+) -> None:
+    """Updates the stored JSON config and heartbeat line in Discord."""
+    if heartbeat_status is None:
+        # Preserve existing heartbeat line if only config parameters were edited
+        existing_match = re.search(r"💓 \*\*Heartbeat:\*\* (.+)", config_msg.content)
+        heartbeat_status = existing_match.group(1) if existing_match else "Ready"
+
+    await config_msg.edit(content=format_config_message(config, heartbeat_status))
 
 
 # --- Helpers ---
@@ -129,7 +147,6 @@ def fetch_marketplace_listings(config: dict) -> list[dict]:
 
 
 def parse_numeric_price(item: dict) -> int | None:
-    """Extracts integer Peso amount for min/max price filtering."""
     price_info = item.get("listing_price")
     raw = (
         price_info.get("amount")
@@ -284,6 +301,10 @@ class MarketplaceMonitorClient(discord.Client):
             await self.close()
 
     async def run_check(self) -> str:
+        config_msg = None
+        config = None
+        now_pht = datetime.now(PH_TZ).strftime("%b %d, %Y %I:%M %p PHT")
+
         try:
             channel = self.get_channel(FORUM_CHANNEL_ID) or await self.fetch_channel(FORUM_CHANNEL_ID)
 
@@ -292,21 +313,23 @@ class MarketplaceMonitorClient(discord.Client):
                     f"Channel {FORUM_CHANNEL_ID} is a {type(channel).__name__}, not a ForumChannel!"
                 )
 
-            config, _ = await get_or_create_config(channel)
+            config, config_msg = await get_or_create_config(channel)
 
             if config.get("paused"):
-                msg = "⏸️ Monitor is currently paused via Discord config."
+                msg = f"Paused (checked at {now_pht})"
+                await save_config(config_msg, config, heartbeat_status=msg)
                 print(msg)
-                return msg
+                return f"⏸️ {msg}"
 
             seen_ids = await get_seen_listing_ids(channel, limit=50)
-            print(f"[{datetime.now().strftime('%H:%M:%S')}] Checking {config['keywords']} in {config['location']}...")
+            print(f"[{now_pht}] Checking {config['keywords']} in {config['location']}...")
 
             listings = await asyncio.to_thread(fetch_marketplace_listings, config)
             if not listings:
-                msg = f"🔍 No listings found on Marketplace for `{', '.join(config['keywords'])}` right now."
-                print(msg)
-                return msg
+                heartbeat = f"Last checked **{now_pht}** — 0 listings returned by Marketplace."
+                await save_config(config_msg, config, heartbeat_status=heartbeat)
+                print(heartbeat)
+                return f"🔍 {heartbeat}"
 
             print(f"Retrieved {len(listings)} listings from Apify.")
 
@@ -346,13 +369,19 @@ class MarketplaceMonitorClient(discord.Client):
                 new_posts += 1
                 await asyncio.sleep(1.5)
 
-            msg = f"✅ Scan complete: checked {len(listings)} listing(s), created **{new_posts}** new forum post(s)."
-            print(msg)
-            return msg
+            heartbeat = f"Last checked **{now_pht}** — scanned {len(listings)} item(s), posted **{new_posts}** new match(es)."
+            await save_config(config_msg, config, heartbeat_status=heartbeat)
+            print(heartbeat)
+            return f"✅ {heartbeat}"
         except Exception as e:
-            err_msg = f"❌ Error during scan: `{type(e).__name__}: {e}`"
+            err_msg = f"Error at **{now_pht}**: `{type(e).__name__}: {e}`"
             print(err_msg)
-            return err_msg
+            if config_msg and config:
+                try:
+                    await save_config(config_msg, config, heartbeat_status=err_msg)
+                except Exception:
+                    pass
+            return f"❌ {err_msg}"
 
     @tasks.loop(seconds=LOOP_SECONDS)
     async def monitor_loop(self):
