@@ -2,8 +2,9 @@ name: Marketplace Monitor
 
 on:
   schedule:
+    # Runs every 15 minutes (adjust to '*/10 * * * *' for every 10 mins)
     - cron: '*/5 * * * *'
-  workflow_dispatch: # Adds a manual "Run workflow" button in GitHub so you can test anytime
+  workflow_dispatch: # Lets you click "Run workflow" manually anytime
 
 jobs:
   check-marketplace:
@@ -28,4 +29,5 @@ jobs:
           DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
           CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
           APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
+          RUN_ONCE: "true"
         run: python monitor.py
