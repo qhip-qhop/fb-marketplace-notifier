@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import random
 import asyncio
 import importlib
 from datetime import datetime, timezone, timedelta
@@ -23,6 +24,7 @@ def async_playwright():
             "'pip install playwright' and run 'playwright install chromium'."
         ) from exc
 
+
 # 1. Load environment variables
 env_path = Path(__file__).resolve().parent / ".env"
 if env_path.exists():
@@ -31,7 +33,7 @@ if env_path.exists():
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 raw_channel_id = os.getenv("CHANNEL_ID")
 RUN_ONCE = os.getenv("RUN_ONCE", "false").lower() == "true"
-LOOP_SECONDS = int(os.getenv("LOOP_SECONDS", "300"))
+LOOP_SECONDS = int(os.getenv("LOOP_SECONDS", "900"))
 
 if not all([DISCORD_TOKEN, raw_channel_id]):
     raise ValueError("Missing DISCORD_TOKEN or CHANNEL_ID environment variables!")
@@ -40,12 +42,14 @@ FORUM_CHANNEL_ID = int(raw_channel_id)
 PH_TZ = timezone(timedelta(hours=8))
 
 DEFAULT_CONFIG = {
-    "keywords": ["keyboard"],
+    "keywords": ["keyboard", "mouse", "headset", "mic", "logitech", "razer", "hyperx"],
     "location_slug": "cebu",
     "radius_km": 10,
     "max_age_hours": 3,
     "min_price": 0,
     "max_price": 0,
+    "quiet_start_hour": 0,   # 12:00 AM PHT
+    "quiet_end_hour": 6,     # 6:00 AM PHT
     "paused": False,
 }
 
@@ -125,7 +129,30 @@ async def save_config(
     await config_msg.edit(content=format_config_message(config, heartbeat_status))
 
 
-# --- Playwright Scraper (Intercepts Facebook's GraphQL JSON) ---
+# --- Overnight Throttle ---
+
+def should_skip_overnight(now_dt: datetime, config: dict) -> tuple[bool, str]:
+    """Limits scans to once per hour (minutes 0-14) between quiet_start_hour and quiet_end_hour PHT."""
+    start_h = int(config.get("quiet_start_hour", 0))
+    end_h = int(config.get("quiet_end_hour", 6))
+
+    if start_h == end_h:
+        return False, ""
+
+    in_quiet_window = (
+        (start_h <= now_dt.hour < end_h)
+        if start_h < end_h
+        else (now_dt.hour >= start_h or now_dt.hour < end_h)
+    )
+
+    if in_quiet_window and now_dt.minute >= 15:
+        next_hour = (now_dt + timedelta(hours=1)).strftime("%I:00 %p PHT")
+        return True, f"Overnight mode ({start_h:02d}:00–{end_h:02d}:00 PHT): next hourly check around {next_hour}"
+
+    return False, ""
+
+
+# --- Playwright Scraper ---
 
 def _extract_listings_from_json(node, found: list[dict]) -> None:
     """Recursively walks Facebook's GraphQL/Relay JSON to extract Marketplace listing objects."""
@@ -140,10 +167,11 @@ def _extract_listings_from_json(node, found: list[dict]) -> None:
 
 
 async def scrape_marketplace_playwright(config: dict) -> list[dict]:
-    """Opens Marketplace in headless Chromium and captures listings via GraphQL, embedded JSON, and DOM."""
+    """Opens Marketplace in Chromium with Cebu geolocation, strips 'for (;;);', and extracts listings."""
     cookies = load_fb_cookies()
     collected_by_id: dict[str, dict] = {}
     location_slug = config.get("location_slug", "cebu").strip("/")
+    radius_km = config.get("radius_km", 10)
 
     raw_kw = config["keywords"]
     keywords = [raw_kw] if isinstance(raw_kw, str) else list(raw_kw)
@@ -157,7 +185,10 @@ async def scrape_marketplace_playwright(config: dict) -> list[dict]:
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                 "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
             ),
-            locale="en-US",
+            locale="en-PH",
+            timezone_id="Asia/Manila",
+            geolocation={"latitude": 10.3157, "longitude": 123.8854},
+            permissions=["geolocation"],
         )
         await context.add_cookies(cookies)
         page = await context.new_page()
@@ -172,7 +203,6 @@ async def scrape_marketplace_playwright(config: dict) -> list[dict]:
                         line = line.strip()
                         if not line:
                             continue
-                        # Strip Facebook's anti-hijacking 'for (;;);' prefix
                         if line.startswith("for (;;);"):
                             line = line[len("for (;;);"):].strip()
                         data = json.loads(line)
@@ -192,11 +222,17 @@ async def scrape_marketplace_playwright(config: dict) -> list[dict]:
             encoded_kw = quote_plus(kw)
             url = (
                 f"https://www.facebook.com/marketplace/{location_slug}/search/"
-                f"?query={encoded_kw}&sortBy=creation_time_descend&daysSinceListed=1&exact=false"
+                f"?query={encoded_kw}"
+                f"&sortBy=creation_time_descend"
+                f"&daysSinceListed=1"
+                f"&exact=false"
+                f"&latitude=10.3157"
+                f"&longitude=123.8854"
+                f"&radiusKM={radius_km}"
             )
             try:
                 await page.goto(url, wait_until="domcontentloaded", timeout=25000)
-                await page.wait_for_timeout(3500)
+                await page.wait_for_timeout(random.randint(3000, 5000))
             except Exception as nav_err:
                 print(f"     ⚠️ Timeout/error loading '{kw}': {nav_err}")
                 continue
@@ -205,7 +241,7 @@ async def scrape_marketplace_playwright(config: dict) -> list[dict]:
                 await browser.close()
                 raise RuntimeError("Facebook redirected to login/checkpoint — refresh FB_COOKIES!")
 
-            # 1) Parse all <script type="application/json"> tags in the page
+            # 1) Parse inline JSON embedded in <script type="application/json"> tags
             script_payloads = await page.eval_on_selector_all(
                 'script[type="application/json"]',
                 "els => els.map(e => e.textContent)",
@@ -224,47 +260,50 @@ async def scrape_marketplace_playwright(config: dict) -> list[dict]:
                 except Exception:
                     pass
 
-            # Scroll to trigger lazy-loaded GraphQL feed requests
-            await page.mouse.wheel(0, 1500)
-            await page.wait_for_timeout(2000)
+            # Randomized scroll to trigger lazy-loaded GraphQL items naturally
+            await page.mouse.wheel(0, random.randint(1100, 1800))
+            await page.wait_for_timeout(random.randint(2000, 3500))
 
-            # 2) DOM Fallback: read rendered listing cards directly if JSON didn't catch them
-            if not collected_by_id:
-                dom_cards = await page.eval_on_selector_all(
-                    'a[href*="/marketplace/item/"]',
-                    """els => els.map(a => {
-                        const img = a.querySelector('img');
-                        return {
-                            href: a.href,
-                            text: a.innerText || '',
-                            img: img ? img.src : ''
-                        };
-                    })""",
-                )
-                for card in dom_cards:
-                    m = re.search(r"/marketplace/item/(\d+)", card.get("href", ""))
-                    if not m:
-                        continue
-                    lid = m.group(1)
-                    lines = [ln.strip() for ln in card.get("text", "").splitlines() if ln.strip()]
-                    if len(lines) < 2:
-                        continue
-                    price_str = lines[0]
-                    title_str = lines[1]
-                    loc_str = lines[2] if len(lines) > 2 else "Cebu City"
-                    collected_by_id[lid] = {
-                        "id": lid,
-                        "marketplace_listing_title": title_str,
-                        "listing_price": {"formatted_amount": price_str, "amount": price_str},
-                        "location": {"name": loc_str},
-                        "primary_listing_photo": {"image": {"uri": card.get("img")}} if card.get("img") else None,
-                    }
+            # 2) DOM Fallback if JSON extraction caught nothing for this search
+            dom_cards = await page.eval_on_selector_all(
+                'a[href*="/marketplace/item/"]',
+                """els => els.map(a => {
+                    const img = a.querySelector('img');
+                    return {
+                        href: a.href,
+                        text: a.innerText || '',
+                        img: img ? img.src : ''
+                    };
+                })""",
+            )
+            for card in dom_cards:
+                m = re.search(r"/marketplace/item/(\d+)", card.get("href", ""))
+                if not m:
+                    continue
+                lid = m.group(1)
+                if lid in collected_by_id:
+                    continue
+                lines = [ln.strip() for ln in card.get("text", "").splitlines() if ln.strip()]
+                if len(lines) < 2:
+                    continue
+                price_str = lines[0]
+                title_str = lines[1]
+                loc_str = lines[2] if len(lines) > 2 else "Cebu City"
+                collected_by_id[lid] = {
+                    "id": lid,
+                    "marketplace_listing_title": title_str,
+                    "listing_price": {"formatted_amount": price_str, "amount": price_str},
+                    "location": {"name": loc_str},
+                    "primary_listing_photo": {"image": {"uri": card.get("img")}} if card.get("img") else None,
+                }
 
             print(f"     Total unique listings captured so far: {len(collected_by_id)}")
 
         await browser.close()
 
     return list(collected_by_id.values())
+
+
 # --- Helpers ---
 
 def extract_listing_id(text: str) -> str | None:
@@ -411,10 +450,11 @@ class MarketplaceMonitorClient(discord.Client):
             await self.run_check()
             await self.close()
 
-    async def run_check(self) -> str:
+    async def run_check(self, bypass_quiet: bool = False) -> str:
         config_msg = None
         config = None
-        now_pht = datetime.now(PH_TZ).strftime("%b %d, %Y %I:%M %p PHT")
+        now_dt = datetime.now(PH_TZ)
+        now_pht = now_dt.strftime("%b %d, %Y %I:%M %p PHT")
 
         try:
             channel = self.get_channel(FORUM_CHANNEL_ID) or await self.fetch_channel(FORUM_CHANNEL_ID)
@@ -425,8 +465,18 @@ class MarketplaceMonitorClient(discord.Client):
                 await save_config(config_msg, config, heartbeat_status=msg)
                 return f"⏸️ {msg}"
 
+            if not bypass_quiet:
+                skip_overnight, skip_reason = should_skip_overnight(now_dt, config)
+                if skip_overnight:
+                    msg = f"{skip_reason} (skipped at {now_pht})"
+                    await save_config(config_msg, config, heartbeat_status=msg)
+                    print(msg)
+                    return f"🌙 {msg}"
+
             seen_ids = await get_seen_listing_ids(channel, limit=80)
-            print(f"[{now_pht}] Scraping {len(config['keywords'])} keywords via Playwright...")
+            raw_kw = config["keywords"]
+            keywords = [raw_kw.lower()] if isinstance(raw_kw, str) else [k.lower() for k in raw_kw]
+            print(f"[{now_pht}] Scraping {len(keywords)} keywords via Playwright...")
 
             listings = await scrape_marketplace_playwright(config)
             if not listings:
@@ -435,7 +485,6 @@ class MarketplaceMonitorClient(discord.Client):
                 return f"🔍 {heartbeat}"
 
             new_posts = 0
-            keywords = [k.lower() for k in config["keywords"]]
             min_p = config.get("min_price", 0)
             max_p = config.get("max_price", 0)
 
@@ -446,6 +495,11 @@ class MarketplaceMonitorClient(discord.Client):
                 if not listing_id or listing_id in seen_ids:
                     continue
                 if not any(kw in raw_title.lower() for kw in keywords):
+                    continue
+
+                # Skip non-Philippine currency listings if Facebook falls back to a foreign IP location
+                formatted_price = format_price(item)
+                if "$" in formatted_price:
                     continue
 
                 num_price = parse_numeric_price(item)
@@ -501,6 +555,8 @@ client = MarketplaceMonitorClient(intents=intents)
     max_age_hours="Only notify for items listed within X hours",
     min_price="Minimum price in PHP (0 to disable)",
     max_price="Maximum price in PHP (0 to disable)",
+    quiet_start_hour="Overnight hourly mode start hour (0-23 PHT, e.g., 0 for 12 AM)",
+    quiet_end_hour="Overnight hourly mode end hour (0-23 PHT, e.g., 6 for 6 AM)",
     paused="Pause or resume scraping",
 )
 async def update_config(
@@ -511,6 +567,8 @@ async def update_config(
     max_age_hours: int | None = None,
     min_price: int | None = None,
     max_price: int | None = None,
+    quiet_start_hour: int | None = None,
+    quiet_end_hour: int | None = None,
     paused: bool | None = None,
 ):
     await interaction.response.defer(ephemeral=True)
@@ -529,6 +587,10 @@ async def update_config(
         config["min_price"] = min_price
     if max_price is not None:
         config["max_price"] = max_price
+    if quiet_start_hour is not None:
+        config["quiet_start_hour"] = quiet_start_hour % 24
+    if quiet_end_hour is not None:
+        config["quiet_end_hour"] = quiet_end_hour % 24
     if paused is not None:
         config["paused"] = paused
 
@@ -542,7 +604,8 @@ async def update_config(
 @client.tree.command(name="scan", description="Trigger an immediate Marketplace check right now")
 async def manual_scan(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True)
-    result_summary = await client.run_check()
+    # Manual /scan bypasses the 12 AM - 6 AM overnight throttle so you can test anytime
+    result_summary = await client.run_check(bypass_quiet=True)
     await interaction.followup.send(result_summary, ephemeral=True)
 
 
