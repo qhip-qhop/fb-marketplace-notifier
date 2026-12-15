@@ -14,15 +14,17 @@ from dotenv import load_dotenv
 
 
 def async_playwright():
-    """Load Playwright only when scraping, with a clear setup error."""
-    try:
-        module = importlib.import_module("playwright.async_api")
-        return module.async_playwright()
-    except ImportError as exc:
-        raise RuntimeError(
-            "Playwright is not installed. Install it with "
-            "'pip install playwright' and run 'playwright install chromium'."
-        ) from exc
+    """Load Patchright/Playwright only when scraping, with a clear setup error."""
+    for pkg in ("patchright.async_api", "playwright.async_api"):
+        try:
+            module = importlib.import_module(pkg)
+            return module.async_playwright()
+        except ImportError:
+            continue
+    raise RuntimeError(
+        "Neither Patchright nor Playwright is installed. Install with "
+        "'pip install patchright' and run 'patchright install chromium'."
+    )
 
 
 # 1. Load environment variables
@@ -48,8 +50,9 @@ DEFAULT_CONFIG = {
     "max_age_hours": 3,
     "min_price": 0,
     "max_price": 0,
-    "quiet_start_hour": 0,   # 12:00 AM PHT
-    "quiet_end_hour": 6,     # 6:00 AM PHT
+    "quiet_start_hour": 0,      # 12:00 AM PHT
+    "quiet_end_hour": 6,        # 6:00 AM PHT
+    "post_retention_hours": 48, # Delete listing posts older than 48 hours (2 days)
     "paused": False,
 }
 
@@ -97,7 +100,7 @@ def format_config_message(config: dict, heartbeat_status: str = "Waiting for fir
 
 async def get_or_create_config(forum: discord.ForumChannel) -> tuple[dict, discord.Message]:
     all_threads = list(forum.threads)
-    async for archived in forum.archived_threads(limit=20):
+    async for archived in forum.archived_threads(limit=50):
         all_threads.append(archived)
 
     for thread in all_threads:
@@ -152,7 +155,7 @@ def should_skip_overnight(now_dt: datetime, config: dict) -> tuple[bool, str]:
     return False, ""
 
 
-# --- Playwright Scraper ---
+# --- Scraper ---
 
 def _extract_listings_from_json(node, found: list[dict]) -> None:
     """Recursively walks Facebook's GraphQL/Relay JSON to extract Marketplace listing objects."""
@@ -167,7 +170,7 @@ def _extract_listings_from_json(node, found: list[dict]) -> None:
 
 
 async def scrape_marketplace_playwright(config: dict) -> list[dict]:
-    """Opens Marketplace in Chromium with Cebu geolocation, strips 'for (;;);', and extracts listings."""
+    """Opens Marketplace in Chromium with target geolocation, strips 'for (;;);', and extracts listings."""
     cookies = load_fb_cookies()
     collected_by_id: dict[str, dict] = {}
     location_slug = config.get("location_slug", "cebu").strip("/")
@@ -260,11 +263,11 @@ async def scrape_marketplace_playwright(config: dict) -> list[dict]:
                 except Exception:
                     pass
 
-            # Randomized scroll to trigger lazy-loaded GraphQL items naturally
+            # Randomized scroll to trigger lazy-loaded GraphQL items
             await page.mouse.wheel(0, random.randint(1100, 1800))
             await page.wait_for_timeout(random.randint(2000, 3500))
 
-            # 2) DOM Fallback if JSON extraction caught nothing for this search
+            # 2) DOM Fallback for rendered listing cards
             dom_cards = await page.eval_on_selector_all(
                 'a[href*="/marketplace/item/"]',
                 """els => els.map(a => {
@@ -304,7 +307,7 @@ async def scrape_marketplace_playwright(config: dict) -> list[dict]:
     return list(collected_by_id.values())
 
 
-# --- Helpers ---
+# --- Deduplication, Retention Cleanup & Helpers ---
 
 def extract_listing_id(text: str) -> str | None:
     if not text:
@@ -313,29 +316,80 @@ def extract_listing_id(text: str) -> str | None:
     return match.group(1) if match else None
 
 
-async def get_seen_listing_ids(forum: discord.ForumChannel, limit: int = 80) -> set[str]:
-    seen_ids = set()
+def _normalize_signature(title: str, price: str) -> str:
+    """Creates a normalized 'title|price' fingerprint to catch seller reposts with new IDs."""
+    clean_title = re.sub(r"[^a-z0-9]+", " ", title.lower()).strip()
+    clean_price = re.sub(r"[^\d]", "", price)
+    return f"{clean_title}|{clean_price}"
+
+
+async def cleanup_old_posts(forum: discord.ForumChannel, max_age_hours: float = 48) -> int:
+    """Deletes listing threads older than max_age_hours while preserving MONITOR_CONFIG and pinned threads."""
+    if max_age_hours <= 0:
+        return 0
+
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=max_age_hours)
+    threads = list(forum.threads)
+    async for archived in forum.archived_threads(limit=300):
+        threads.append(archived)
+
+    deleted_count = 0
+    for thread in threads:
+        if thread.name == CONFIG_HEADER or getattr(thread, "pinned", False):
+            continue
+
+        created_at = thread.created_at or discord.utils.snowflake_time(thread.id)
+        if created_at < cutoff:
+            try:
+                await thread.delete()
+                deleted_count += 1
+                await asyncio.sleep(0.5)
+            except (discord.Forbidden, discord.HTTPException) as err:
+                print(f"⚠️ Could not delete old thread '{thread.name}': {err}")
+
+    return deleted_count
+
+
+async def get_seen_listings(forum: discord.ForumChannel, limit: int = 300) -> tuple[set[str], set[str]]:
+    """Returns (seen_ids, seen_signatures) across all active and archived Forum threads."""
+    seen_ids: set[str] = set()
+    seen_signatures: set[str] = set()
+
     threads = list(forum.threads)
     async for archived in forum.archived_threads(limit=limit):
         threads.append(archived)
 
-    for thread in threads[:limit]:
+    for thread in threads:
         if thread.name == CONFIG_HEADER:
             continue
+
+        title_match = re.match(r"^\[([^\]]+)\]\s*(.+)$", thread.name)
+        if title_match:
+            seen_signatures.add(_normalize_signature(title_match.group(2), title_match.group(1)))
+
         item_id = extract_listing_id(thread.name)
         if item_id:
             seen_ids.add(item_id)
+
         try:
             starter_msg = thread.starter_message or await thread.fetch_message(thread.id)
             for embed in starter_msg.embeds:
                 for candidate in (embed.url, embed.footer.text if embed.footer else ""):
-                    item_id = extract_listing_id(candidate)
-                    if item_id:
-                        seen_ids.add(item_id)
+                    found_id = extract_listing_id(candidate)
+                    if found_id:
+                        seen_ids.add(found_id)
+
+                if embed.title:
+                    embed_price = ""
+                    for field in embed.fields:
+                        if "Price" in field.name:
+                            embed_price = field.value
+                            break
+                    seen_signatures.add(_normalize_signature(embed.title, embed_price))
         except discord.NotFound:
             continue
 
-    return seen_ids
+    return seen_ids, seen_signatures
 
 
 def parse_numeric_price(item: dict) -> int | None:
@@ -473,10 +527,15 @@ class MarketplaceMonitorClient(discord.Client):
                     print(msg)
                     return f"🌙 {msg}"
 
-            seen_ids = await get_seen_listing_ids(channel, limit=80)
+            retention_hours = float(config.get("post_retention_hours", 48))
+            deleted_old = await cleanup_old_posts(channel, max_age_hours=retention_hours)
+            if deleted_old:
+                print(f"🧹 Deleted {deleted_old} listing post(s) older than {retention_hours:g}h.")
+
+            seen_ids, seen_signatures = await get_seen_listings(channel, limit=300)
             raw_kw = config["keywords"]
             keywords = [raw_kw.lower()] if isinstance(raw_kw, str) else [k.lower() for k in raw_kw]
-            print(f"[{now_pht}] Scraping {len(keywords)} keywords via Playwright...")
+            print(f"[{now_pht}] Scraping {len(keywords)} keywords...")
 
             listings = await scrape_marketplace_playwright(config)
             if not listings:
@@ -491,14 +550,14 @@ class MarketplaceMonitorClient(discord.Client):
             for item in listings:
                 listing_id = str(item.get("id") or "")
                 raw_title = str(item.get("marketplace_listing_title") or "")
+                formatted_price = format_price(item)
+                headline, _ = format_title_and_notes(raw_title)
+                sig = _normalize_signature(headline, formatted_price)
 
-                if not listing_id or listing_id in seen_ids:
+                if not listing_id or listing_id in seen_ids or sig in seen_signatures:
                     continue
                 if not any(kw in raw_title.lower() for kw in keywords):
                     continue
-
-                # Skip non-Philippine currency listings if Facebook falls back to a foreign IP location
-                formatted_price = format_price(item)
                 if "$" in formatted_price:
                     continue
 
@@ -516,10 +575,15 @@ class MarketplaceMonitorClient(discord.Client):
                 post_title, embed = build_embed(item, listed_age, config["radius_km"])
                 await channel.create_thread(name=post_title, embed=embed)
                 seen_ids.add(listing_id)
+                seen_signatures.add(sig)
                 new_posts += 1
                 await asyncio.sleep(1.5)
 
-            heartbeat = f"Last checked **{now_pht}** — scanned {len(listings)} item(s), posted **{new_posts}** new match(es)."
+            cleanup_note = f", deleted **{deleted_old}** expired" if deleted_old else ""
+            heartbeat = (
+                f"Last checked **{now_pht}** — scanned {len(listings)} item(s), "
+                f"posted **{new_posts}** new match(es){cleanup_note}."
+            )
             await save_config(config_msg, config, heartbeat_status=heartbeat)
             print(heartbeat)
             return f"✅ {heartbeat}"
@@ -557,6 +621,7 @@ client = MarketplaceMonitorClient(intents=intents)
     max_price="Maximum price in PHP (0 to disable)",
     quiet_start_hour="Overnight hourly mode start hour (0-23 PHT, e.g., 0 for 12 AM)",
     quiet_end_hour="Overnight hourly mode end hour (0-23 PHT, e.g., 6 for 6 AM)",
+    post_retention_hours="Auto-delete Discord posts older than X hours (default 48, 0 to disable)",
     paused="Pause or resume scraping",
 )
 async def update_config(
@@ -569,6 +634,7 @@ async def update_config(
     max_price: int | None = None,
     quiet_start_hour: int | None = None,
     quiet_end_hour: int | None = None,
+    post_retention_hours: int | None = None,
     paused: bool | None = None,
 ):
     await interaction.response.defer(ephemeral=True)
@@ -591,6 +657,8 @@ async def update_config(
         config["quiet_start_hour"] = quiet_start_hour % 24
     if quiet_end_hour is not None:
         config["quiet_end_hour"] = quiet_end_hour % 24
+    if post_retention_hours is not None:
+        config["post_retention_hours"] = max(0, post_retention_hours)
     if paused is not None:
         config["paused"] = paused
 
@@ -604,7 +672,6 @@ async def update_config(
 @client.tree.command(name="scan", description="Trigger an immediate Marketplace check right now")
 async def manual_scan(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True)
-    # Manual /scan bypasses the 12 AM - 6 AM overnight throttle so you can test anytime
     result_summary = await client.run_check(bypass_quiet=True)
     await interaction.followup.send(result_summary, ephemeral=True)
 
